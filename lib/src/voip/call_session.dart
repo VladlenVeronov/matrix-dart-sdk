@@ -1848,7 +1848,15 @@ class CallSession {
   }) async {
     Logs().d('[VOIP] sending content type $type, with conf: $content');
     txid ??= VoIP.customTxid ?? client.generateUniqueTransactionId();
-    final mustEncrypt = room.encrypted && client.encryptionEnabled;
+    // VIR.GROUP fork: keep m.call.* signaling plaintext even in E2EE rooms
+    // so Sygnal can forward type=m.call.invite to the bg FCM handler, which
+    // surfaces CallKit/ConnectionService UI on killed devices. The Matrix
+    // spec permits unencrypted call signaling in encrypted rooms; receivers
+    // accept either form. Trade-off: fact-of-call + sender + room_id reach
+    // the push gateway (already exposed by message banners).
+    final mustEncrypt = room.encrypted &&
+        client.encryptionEnabled &&
+        !type.startsWith('m.call.');
 
     // opponentDeviceId is only set for a few events during group calls,
     // therefore only group calls use to-device messages for call events
