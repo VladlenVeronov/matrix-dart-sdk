@@ -339,7 +339,26 @@ class MeshBackend extends CallBackend {
         continue;
       }
 
-      final List<StatsReport> statsReport = await stream.pc!.getStats();
+      // vir-group patch 2026-12-22: guard remote pc=null too.
+      // active-speaker loop runs every second; between the pc==null
+      // check for local-only streams above and this getStats() the
+      // remote peer connection can be torn down (dispose race on
+      // rejoin, hangup, backend swap). Previously threw "peerConnection
+      // is null"/"is closed" straight to PlatformDispatcher.onError,
+      // surfacing as 3 fatals/week in client_errors.
+      final pc = stream.pc;
+      if (pc == null) continue;
+      final List<StatsReport> statsReport;
+      try {
+        statsReport = await pc.getStats();
+      } catch (e, s) {
+        Logs().d(
+          '[VOIP] active-speaker getStats skipped (pc gone)',
+          e,
+          s,
+        );
+        continue;
+      }
       statsReport
           .removeWhere((element) => !element.values.containsKey('audioLevel'));
 

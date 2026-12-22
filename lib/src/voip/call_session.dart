@@ -641,15 +641,44 @@ class CallSession {
     }
 
     if (addToPeerConnection) {
-      if (purpose == SDPStreamMetadataPurpose.Screenshare) {
+      // vir-group patch 2026-12-22: guard against pc=null/closed race.
+      // MeshBackend._onIncomingCallInMeshStart → answerWithStreams →
+      // gotCallFeedsForAnswer → addLocalStream → addTrack fires 12
+      // fatal crashes per week in production (flutter_webrtc throws
+      // "peerConnection is null" / "...is closed"). The race happens
+      // when a Mesh peer's pc is torn down between gotCallFeeds* and
+      // this point. Log and skip the track-add instead of bubbling
+      // the exception up to PlatformDispatcher.onError.
+      if (pc == null) {
+        Logs().w(
+          '[VOIP] addLocalStream: pc is null, skipping track-add '
+          '(purpose=$purpose callId=$callId)',
+        );
+      } else if (purpose == SDPStreamMetadataPurpose.Screenshare) {
         _screensharingSenders.clear();
         for (final track in stream.getTracks()) {
-          _screensharingSenders.add(await pc!.addTrack(track, stream));
+          try {
+            _screensharingSenders.add(await pc!.addTrack(track, stream));
+          } catch (e, s) {
+            Logs().w(
+              '[VOIP] screen-share addTrack failed, continuing',
+              e,
+              s,
+            );
+          }
         }
       } else if (purpose == SDPStreamMetadataPurpose.Usermedia) {
         _usermediaSenders.clear();
         for (final track in stream.getTracks()) {
-          _usermediaSenders.add(await pc!.addTrack(track, stream));
+          try {
+            _usermediaSenders.add(await pc!.addTrack(track, stream));
+          } catch (e, s) {
+            Logs().w(
+              '[VOIP] usermedia addTrack failed, continuing',
+              e,
+              s,
+            );
+          }
         }
       }
     }
