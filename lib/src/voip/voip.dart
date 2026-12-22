@@ -315,10 +315,23 @@ class VoIP {
             return;
           }
           if (call.remotePartyId != null && call.remotePartyId != partyId) {
+            // vir-group patch 2026-12-22: downgrade to WARN — don't
+            // reject. Android main isolate + FCM background isolate
+            // each init VoIP with own currentSessionId → random
+            // localPartyId → send two m.call.answer with DIFFERENT
+            // party_ids. First set call.remotePartyId; second and all
+            // subsequent events (candidates, hangup) got rejected →
+            // DTLS never completed → каллер hangup after 2s. Tolerate
+            // the mismatch: downstream _onCallAnswer still has its own
+            // "already answered" guard (call_session.dart line 601) so
+            // the second answer's SDP is not double-processed; the
+            // candidates/select_answer events just get through.
             Logs().w(
-              'Ignoring call event ${event.type} for room ${room.id} from sender with a different party_id $partyId, expected party_id: ${call.remotePartyId}',
+              'party_id mismatch on ${event.type} room ${room.id}: '
+              'got $partyId, expected ${call.remotePartyId} — tolerating '
+              '(fork patch — bg-isolate dual-answer race)',
             );
-            return;
+            // do NOT return — fall through
           }
           if ((call.remotePartyId != null &&
               call.remotePartyId == localPartyId)) {
