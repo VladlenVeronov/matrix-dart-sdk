@@ -686,8 +686,19 @@ class CallSession {
     if (purpose == SDPStreamMetadataPurpose.Usermedia) {
       _speakerOn = type == CallType.kVideo;
       if (!voip.delegate.isWeb && stream.getAudioTracks().isNotEmpty) {
-        final audioTrack = stream.getAudioTracks()[0];
-        audioTrack.enableSpeakerphone(_speakerOn);
+        // vir-group patch 2026-12-22: flutter_webrtc Linux desktop
+        // plugin не реалізує enableSpeakerphone — вилітає
+        // MissingPluginException fatal у client_errors. Mobile / macOS
+        // реалізують, тому swallow на Linux + log замість crash.
+        try {
+          final audioTrack = stream.getAudioTracks()[0];
+          audioTrack.enableSpeakerphone(_speakerOn);
+        } catch (e) {
+          Logs().w(
+            '[VOIP] enableSpeakerphone not supported on this platform, '
+            'skipping: $e',
+          );
+        }
       }
     }
 
