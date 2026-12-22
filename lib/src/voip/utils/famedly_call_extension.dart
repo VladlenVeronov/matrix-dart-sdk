@@ -259,10 +259,39 @@ extension FamedlyCallMemberEventsExtension on Room {
           ((timer) async {
             Logs()
                 .v('[_restartDelayedLeaveEventTimer] heartbeat delayed event');
-            await client.manageDelayedEvent(
-              _delayedLeaveEventId!,
-              DelayedEventAction.restart,
-            );
+            // vir-group patch 2026-12-22: swallow M_NOT_FOUND if the
+            // server has already fired/expired the delayed leave event
+            // (e.g. user fell offline for longer than
+            // delayedEventApplyLeave). 14 fatal/week у vir-group
+            // client_errors on 4.7.38+233 — crash would otherwise
+            // kill the whole app from a periodic timer.
+            try {
+              await client.manageDelayedEvent(
+                _delayedLeaveEventId!,
+                DelayedEventAction.restart,
+              );
+            } on MatrixException catch (e) {
+              if (e.error == MatrixError.M_NOT_FOUND) {
+                Logs().w(
+                  '[_restartDelayedLeaveEventTimer] delayed event '
+                  'already gone on server — cancelling heartbeat',
+                );
+                timer.cancel();
+                _restartDelayedLeaveEventTimer = null;
+                _delayedLeaveEventId = null;
+              } else {
+                Logs().e(
+                  '[_restartDelayedLeaveEventTimer] restart failed',
+                  e,
+                );
+              }
+            } catch (e, s) {
+              Logs().e(
+                '[_restartDelayedLeaveEventTimer] restart failed',
+                e,
+                s,
+              );
+            }
           }),
         );
       }
