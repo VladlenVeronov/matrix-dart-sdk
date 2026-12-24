@@ -503,6 +503,28 @@ class VoIP {
       iceServers: await getIceServers(),
     );
 
+    // VIR.GROUP fork: re-check the calls map AFTER the await. The guard
+    // on line 451 only covers the fast path; `await getIceServers()`
+    // suspends and two concurrent onCallInvite deliveries for the same
+    // (room, callId) can both pass the first null-check before either
+    // writes. Without this second check, createNewCall overwrites the
+    // first session in the map, we emit handleNewCall twice with two
+    // distinct CallSession instances (different localPartyId), each
+    // with its own peer connection — UI binds the first, ICE/state
+    // events emit on the second, so the receiver UI hangs on
+    // "З'єднання…" while audio actually plays through the live PC, and
+    // the two mic streams interfere producing audio crackling.
+    final existingAfterAwait =
+        calls[VoipId(roomId: room.id, callId: callId)];
+    if (existingAfterAwait != null &&
+        existingAfterAwait.state != CallState.kEnded) {
+      Logs().v(
+        '[VOIP] onCallInvite: dropping duplicate — sibling onCallInvite '
+        'created session for $callId while we awaited getIceServers',
+      );
+      return;
+    }
+
     final newCall = createNewCall(opts);
 
     /// both invitee userId and deviceId are set here because there can be
