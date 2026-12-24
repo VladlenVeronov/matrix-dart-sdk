@@ -1520,11 +1520,21 @@ class CallSession {
     }
 
     if (selectedPartyId != localPartyId) {
+      // vir-group tolerate (sibling to 82b6e14a voip.dart patch):
+      // Android main Dart isolate and firebase_messaging bg isolate each
+      // boot a Client with distinct currentSessionId → distinct
+      // localPartyId. Both answer the same incoming invite. Caller's
+      // select_answer only names one; the other party receives
+      // selectedPartyId belonging to its sibling and historically
+      // self-terminated with answeredElsewhere, tearing down the live
+      // peer-connection the user is actually talking through.
+      // Tolerate by logging only — if this really were a different
+      // physical device answering, the peer sends an explicit
+      // m.call.hangup which does teardown deterministically.
       Logs().w(
-        'Got select_answer for party ID $selectedPartyId: we are party ID $localPartyId.',
+        'Got select_answer for party ID $selectedPartyId: we are party ID $localPartyId — tolerating (fork patch, Android main+FCM-bg isolate party_id race).',
       );
-      // The other party has picked somebody else's answer
-      await terminate(CallParty.kRemote, CallErrorCode.answeredElsewhere, true);
+      return;
     }
   }
 
