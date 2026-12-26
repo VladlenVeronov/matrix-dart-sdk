@@ -14,6 +14,13 @@ class MeshBackend extends CallBackend {
     super.type = 'mesh',
   });
 
+  /// vir-fix 2026-12-25: audio-only hint. When true, initLocalStream asks
+  /// for audio alone instead of the hardcoded CallType.kVideo — on Linux
+  /// desktops without a camera (or any host where V4L2 cold-open is
+  /// flaky) this is the difference between gc.enter() succeeding and
+  /// the whole audio-only group call failing to connect.
+  bool preferAudioOnly = false;
+
   final List<CallSession> _callSessions = [];
 
   /// participant:volume
@@ -653,7 +660,14 @@ class MeshBackend extends CallBackend {
       MediaStream stream;
 
       try {
-        stream = await _getUserMedia(groupCall, CallType.kVideo);
+        // vir-fix 2026-12-25: honour preferAudioOnly so audio-only group
+        // calls skip the camera grab entirely instead of trying
+        // getUserMedia({video:true, audio:true}) and failing on hosts
+        // where the camera is unavailable or busy.
+        stream = await _getUserMedia(
+          groupCall,
+          preferAudioOnly ? CallType.kVoice : CallType.kVideo,
+        );
       } catch (error) {
         groupCall.setState(GroupCallState.localCallFeedUninitialized);
         rethrow;
@@ -1027,12 +1041,25 @@ class MeshBackend extends CallBackend {
   }
 
   @override
+  // vir-fix 2026-12-26 (FIX-K): extend feed payload with a namespaced
+  // `vir.has_video` marker so invitees can distinguish an audio-only
+  // group call from a video one BEFORE they call gc.enter() — Famedly
+  // SDK's `userMediaStreams[*].videoMuted` probe is empty until the
+  // invitee's own peer connections come up, which is too late to drive
+  // the pre-join sheet. MSC3401 is silent on media type, so we extend
+  // the feed object with a `vir.*` namespaced field; peers that don't
+  // understand it ignore it harmlessly. Encoded as a string to keep
+  // the Map<String, String> signature (and the caller's JSON writer).
   List<Map<String, String>>? getCurrentFeeds() {
     return _getLocalStreams()
         .map(
-          (feed) => ({
+          (feed) => <String, String>{
             'purpose': feed.purpose,
-          }),
+            'vir.has_video':
+                (feed.stream?.getVideoTracks().isNotEmpty ?? false)
+                    ? 'true'
+                    : 'false',
+          },
         )
         .toList();
   }

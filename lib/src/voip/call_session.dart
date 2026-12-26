@@ -29,6 +29,11 @@ import 'package:matrix/src/voip/models/call_options.dart';
 import 'package:matrix/src/voip/models/voip_id.dart';
 import 'package:matrix/src/voip/utils/stream_helper.dart';
 import 'package:matrix/src/voip/utils/user_media_constraints.dart';
+// vir-fix 2026-12-26 (FIX-H): Linux VPN interface ICE filter — see helper
+// files for rationale. Conditional import keeps web builds working.
+import 'package:matrix/src/voip/utils/vpn_interface_filter_stub.dart'
+    if (dart.library.io) 'package:matrix/src/voip/utils/vpn_interface_filter_io.dart'
+    as vpn_filter;
 
 /// Parses incoming matrix events to the apropriate webrtc layer underneath using
 /// a `WebRTCDelegate`. This class is also responsible for sending any outgoing
@@ -58,6 +63,13 @@ class CallSession {
 
   final _remoteCandidates = <RTCIceCandidate>[];
   final _localCandidates = <RTCIceCandidate>[];
+  // vir-fix 2026-12-26 (FIX-H): IPv4 addresses bound to VPN tunnel
+  // interfaces on the local host, collected once per PeerConnection.
+  // Populated in `_preparePeerConnection`. Linux-only in practice (stub
+  // returns empty everywhere else). Candidates whose base sits in this
+  // set are not advertised to the peer — prevents fragmented DTLS
+  // ServerHello flights when the Linux caller lands on DTLS role=server.
+  Set<String> _vpnBaseIPs = const <String>{};
 
   AssertedIdentity? get remoteAssertedIdentity => _remoteAssertedIdentity;
   AssertedIdentity? _remoteAssertedIdentity;
@@ -404,7 +416,10 @@ class CallSession {
     if (direction == CallDirection.kOutgoing) {
       setCallState(CallState.kConnecting);
       await pc!.setRemoteDescription(answer);
-      for (final candidate in _remoteCandidates) {
+      // vir-fix 2026-12-25: snapshot candidate list — late m.call.candidates
+      // can append to _remoteCandidates mid-iteration → Concurrent modification
+      // crash, caller stuck on kConnecting, receiver never sees select_answer.
+      for (final candidate in List<RTCIceCandidate>.from(_remoteCandidates)) {
         await pc!.addCandidate(candidate);
       }
     }
@@ -444,10 +459,32 @@ class CallSession {
     }
 
     try {
+      // vir-fix 2026-12-26 (FIX-I): guard mesh-glare / sticky-redirect race.
+      // If our session got terminated between the arrival of this negotiate
+      // event and the dispatcher reaching this point, our `pc` is already
+      // closed and setRemoteDescription will throw "cannot set remote on
+      // closed". Return cleanly instead of surfacing a fatal.
+      if (callHasEnded ||
+          pc == null ||
+          pc!.signalingState == RTCSignalingState.RTCSignalingStateClosed) {
+        Logs().w('[VOIP] FIX-I: onCallNegotiate on closed/ended session '
+            'ignored (state=$state signalingState=${pc?.signalingState}).');
+        return;
+      }
       await pc!.setRemoteDescription(description);
       RTCSessionDescription? answer;
       if (description.type == 'offer') {
         try {
+          // vir-fix 2026-12-26 (FIX-I): re-check — setRemoteDescription is
+          // async and the session could terminate mid-await.
+          if (callHasEnded ||
+              pc == null ||
+              pc!.signalingState ==
+                  RTCSignalingState.RTCSignalingStateClosed) {
+            Logs().w('[VOIP] FIX-I: PC closed during setRemoteDescription; '
+                'skip createAnswer.');
+            return;
+          }
           answer = await pc!.createAnswer({});
         } catch (e) {
           await terminate(CallParty.kLocal, CallErrorCode.createAnswer, true);
@@ -924,10 +961,26 @@ class CallSession {
     await voip.delegate.stopRingtone();
 
     if (direction == CallDirection.kIncoming) {
+      // vir-fix 2026-12-26 (FIX-I): guard answer() against closed PC.
+      // In mesh glare the invitee can have its PC closed by a sticky-member
+      // redirect mid-flight. Without this guard createAnswer throws
+      // "PeerConnection cannot create an answer in a state other than
+      // have-remote-offer or have-local-pranswer" (fatal in Android client
+      // telemetry 2026-12-26 14:03:48Z).
+      if (callHasEnded ||
+          pc == null ||
+          pc!.signalingState == RTCSignalingState.RTCSignalingStateClosed) {
+        Logs().w('[VOIP] FIX-I: answer() on closed/ended session ignored '
+            '(state=$state signalingState=${pc?.signalingState}).');
+        return;
+      }
       setCallState(CallState.kCreateAnswer);
 
       final answer = await pc!.createAnswer({});
-      for (final candidate in _remoteCandidates) {
+      // vir-fix 2026-12-25: snapshot candidate list — same iteration race as
+      // the kOutgoing branch above; a candidates event mid-createAnswer blows
+      // up the iterator and leaves the callee stuck.
+      for (final candidate in List<RTCIceCandidate>.from(_remoteCandidates)) {
         await pc!.addCandidate(candidate);
       }
 
@@ -1178,6 +1231,25 @@ class CallSession {
 
   Future<void> onNegotiationNeeded() async {
     Logs().d('Negotiation is needed!');
+    // vir-fix 2026-12-26 (FIX-I): guard renegotiation against closed PC.
+    // In mesh group calls the SDK can terminate a peer's CallSession
+    // (sticky-member redirect, glare loser, stream metadata purpose
+    // loss), which closes `pc`. `onNegotiationNeeded` can still fire
+    // after that from a late track removal or transceiver mutation —
+    // calling `pc!.createOffer` on a closed connection throws
+    // `WEBRTC_CREATE_OFFER_ERROR: CreateOffer called when
+    // PeerConnection is closed`, which `_getLocalOfferFailed` surfaces
+    // as `CallStateChange.kError` and the whole group call collapses.
+    // Early-return if the session has terminated or the native PC has
+    // transitioned to the `closed` signaling state.
+    if (callHasEnded ||
+        pc == null ||
+        pc!.signalingState == RTCSignalingState.RTCSignalingStateClosed) {
+      Logs().w('[VOIP] FIX-I: onNegotiationNeeded on closed/ended '
+          'session ignored (state=$state signalingState='
+          '${pc?.signalingState}).');
+      return;
+    }
     _makingOffer = true;
     try {
       // The first addTrack(audio track) on iOS will trigger
@@ -1185,6 +1257,14 @@ class CallSession {
       // audio m-line, add delay and wait for video track to be added,
       // then createOffer can get audio/video m-line correctly.
       await Future.delayed(voip.timeouts!.delayBeforeOffer);
+      // vir-fix 2026-12-26 (FIX-I): re-check after the delay — the PC
+      // may have closed while we awaited.
+      if (callHasEnded ||
+          pc == null ||
+          pc!.signalingState == RTCSignalingState.RTCSignalingStateClosed) {
+        Logs().w('[VOIP] FIX-I: PC closed during delayBeforeOffer; skip.');
+        return;
+      }
       final offer = await pc!.createOffer({});
       await _gotLocalOffer(offer);
     } catch (e) {
@@ -1202,8 +1282,25 @@ class CallSession {
       pc = await _createPeerConnection();
       pc!.onRenegotiationNeeded = onNegotiationNeeded;
 
+      // vir-fix 2026-12-26 (FIX-H): snapshot VPN tunnel IPs once, before the
+      // peer connection starts gathering. Stub returns empty on non-io
+      // platforms, so this is a no-op on web/mobile.
+      _vpnBaseIPs = await vpn_filter.collectVpnInterfaceIPs();
+      if (_vpnBaseIPs.isNotEmpty) {
+        Logs().i('[VOIP] FIX-H: VPN base IPs to filter: $_vpnBaseIPs');
+      }
+
       pc!.onIceCandidate = (RTCIceCandidate candidate) async {
         if (callHasEnded) return;
+        // vir-fix 2026-12-26 (FIX-H): drop candidates whose local base is a
+        // VPN tunnel address. Prevents Android from pairing on the VPN
+        // relay, which fragments our DTLS ServerHello past tun0 MTU.
+        if (_candidateUsesVpnBase(candidate.candidate)) {
+          Logs().w(
+            '[VOIP] FIX-H: skip VPN-base candidate: ${candidate.candidate}',
+          );
+          return;
+        }
         _localCandidates.add(candidate);
 
         if (state == CallState.kRinging || !_inviteOrAnswerSent) return;
@@ -1257,6 +1354,101 @@ class CallSession {
           }
         }
       };
+      // vir-fix 2026-12-25: on flutter_webrtc 1.6.2+hotfix.4 (Android)
+      // the legacy `onIceConnectionState` callback never emits
+      // `connected` for some pairs — native logs show only the
+      // standardized state crossing `checking → connected`, while the
+      // legacy one stays stuck on `checking` forever. Result: Dart
+      // CallState never flips to `kConnected` and the user sees the
+      // call hanging on "З'єднання…" even though the peer-connection
+      // is actually alive. Mirror ONLY the connected transition on
+      // `onConnectionState` (W3C PeerConnectionState) as a fallback.
+      // Idempotent — `setCallState` is a no-op when already connected.
+      //
+      // Disconnected/failed transitions are deliberately NOT mirrored
+      // here — the legacy `onIceConnectionState` callback DOES fire
+      // for those (2026-12-25 live logs confirm `connected →
+      // disconnected` lands on the legacy channel), and adding a
+      // second handler would race `restartIce()` with itself and
+      // double-bump `iceRestartedCount` past the hangup threshold on
+      // the first blip.
+      pc!.onConnectionState = (RTCPeerConnectionState pcState) async {
+        Logs().v('[VOIP] RTCPeerConnectionState => ${pcState.toString()}');
+        if (pcState == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
+          if (state != CallState.kConnected) {
+            _localCandidates.clear();
+            _remoteCandidates.clear();
+            iceRestartedCount = 0;
+            setCallState(CallState.kConnected);
+            await updateMuteStatus();
+            _missedCall = false;
+          }
+        }
+      };
+      // vir-fix 2026-12-25 (FIX-E): polling fallback. On flutter_webrtc
+      // 1.6.2+hotfix.4 Android, EVEN `onConnectionState` is sometimes
+      // not emitted after a successful standardized ICE
+      // `checking → connected` transition (observed live: the native
+      // `peer_connection.cc:1929` print lands but neither
+      // `onIceConnectionState` nor `onConnectionState` fires on the
+      // Dart side). The UI sits forever on "З'єднання…" and the user
+      // taps hangup. Belt-and-braces: 500 ms polling probe of
+      // `pc.getConnectionState()` once we enter kConnecting. Idempotent
+      // — the callback path (if it fires) wins the race and the next
+      // tick finds `state == kConnected` and cancels itself.
+      Timer.periodic(const Duration(milliseconds: 500), (t) async {
+        if (callHasEnded ||
+            state == CallState.kConnected ||
+            state == CallState.kEnded ||
+            state == CallState.kEnding ||
+            pc == null) {
+          t.cancel();
+          return;
+        }
+        try {
+          // vir-fix 2026-12-25 (FIX-F): poll BOTH getConnectionState (W3C
+          // PeerConnectionState, requires DTLS complete) AND
+          // getIceConnectionState (legacy). The W3C one can stay stuck on
+          // `Connecting` when DTLS handshake is delayed, so by itself it's
+          // not enough. Native `peer_connection.cc:1907` shows the legacy
+          // ICE state crossing `checking → connected → completed` even in
+          // the stuck-callee cases — reading it via platform channel is
+          // the reliable "ICE pair nominated" signal we need.
+          final pcState = await pc!.getConnectionState();
+          final iceState = await pc!.getIceConnectionState();
+          final pcReady = pcState ==
+              RTCPeerConnectionState.RTCPeerConnectionStateConnected;
+          final iceReady = iceState ==
+                  RTCIceConnectionState.RTCIceConnectionStateConnected ||
+              iceState == RTCIceConnectionState.RTCIceConnectionStateCompleted;
+          // vir-fix 2026-12-26 (FIX-F v2): require W3C pcReady, NOT iceReady.
+          // The earlier `(pcReady || iceReady)` was fragile: on Linux the
+          // standardized ICE state (line 1929) transitions to Connected the
+          // moment the ICE pair is nominated — several seconds BEFORE DTLS
+          // actually completes. The old guard then force-set kConnected on
+          // a peer connection that had ICE but no DTLS, user saw "З'єднано"
+          // with silent/corrupted media for 5–10 s until the real DTLS
+          // handshake either finished or the connecting timeout fired.
+          // Live trace 2026-12-26 14:58:01 ICE writable → 14:58:10 DTLS
+          // still handshaking → FIX-G honest hangup. By waiting on the
+          // W3C PeerConnectionState == Connected we guarantee DTLS is done
+          // (that's part of the W3C spec contract) and media actually flows
+          // before we flip the UI.
+          if (pcReady && state != CallState.kConnected) {
+            Logs().w('[VOIP] FIX-F poll: pc=$pcState ice=$iceState but Dart '
+                'state=$state → forcing kConnected (callback-miss recovery).');
+            _localCandidates.clear();
+            _remoteCandidates.clear();
+            iceRestartedCount = 0;
+            setCallState(CallState.kConnected);
+            await updateMuteStatus();
+            _missedCall = false;
+            t.cancel();
+          }
+        } catch (e) {
+          Logs().v('[VOIP] FIX-F poll threw: $e');
+        }
+      });
     } catch (e) {
       Logs().v('[VOIP] prepareMediaStream error => ${e.toString()}');
     }
@@ -1265,6 +1457,21 @@ class CallSession {
   Future<void> onAnsweredElsewhere() async {
     Logs().d('Call ID $callId answered elsewhere');
     await terminate(CallParty.kRemote, CallErrorCode.answeredElsewhere, true);
+  }
+
+  // vir-fix 2026-12-26 (FIX-H): inspect an ICE candidate SDP line and return
+  // true iff its connection address (field 4, 0-indexed) OR the `raddr`
+  // related-address field points into `_vpnBaseIPs`. Covers host, srflx and
+  // relay candidate shapes per RFC 5245 section 15.1.
+  bool _candidateUsesVpnBase(String? sdp) {
+    if (sdp == null || sdp.isEmpty || _vpnBaseIPs.isEmpty) return false;
+    final parts = sdp.split(' ');
+    if (parts.length > 4 && _vpnBaseIPs.contains(parts[4])) return true;
+    final idx = parts.indexOf('raddr');
+    if (idx != -1 && idx + 1 < parts.length) {
+      if (_vpnBaseIPs.contains(parts[idx + 1])) return true;
+    }
+    return false;
   }
 
   Future<void> cleanUp() async {
@@ -1279,7 +1486,26 @@ class CallSession {
 
     try {
       if (pc != null) {
+        // vir-fix 2026-12-27 (FIX-K re-apply): stop every sender track BEFORE
+        // pc.close() so libwebrtc has time to send TURN REFRESH lifetime=0
+        // (DEALLOCATE) on each active TurnPort. Without this, the TURN
+        // allocation leaks and lingers up to 24h in coturn — subsequent
+        // calls accumulate stale state (candidate-pair confusion on the
+        // Android side, user-visible as "first call works, second stuck").
+        // Memory [[matrix-voip-turn-alloc-leak]] + user-reported pattern.
+        try {
+          final senders = await pc!.getSenders();
+          for (final s in senders) {
+            try {
+              await s.track?.stop();
+            } catch (_) {}
+          }
+        } catch (_) {}
+        await Future.delayed(const Duration(milliseconds: 500));
         await pc!.close();
+        // Give TURN REFRESH packets ~800 ms to drain + hit coturn before
+        // dispose() frees the socket.
+        await Future.delayed(const Duration(milliseconds: 800));
         await pc!.dispose();
       }
     } catch (e, s) {
